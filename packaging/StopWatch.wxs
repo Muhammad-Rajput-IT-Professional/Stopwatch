@@ -1,0 +1,80 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<Wix xmlns="http://schemas.microsoft.com/wix/2006/wi">
+  <Product Id="*" Name="Stop Watch" Language="1033" Version="$(var.Version)"
+           Manufacturer="Stop Watch" UpgradeCode="46A12D05-71C6-4A8B-B7A1-1490157C3C92">
+    <Package InstallerVersion="500" Compressed="yes" InstallScope="perUser"
+             InstallPrivileges="limited" Platform="$(var.Platform)"
+             Description="Stop Watch $(var.Platform) installer"/>
+    <MajorUpgrade AllowSameVersionUpgrades="yes" Schedule="afterInstallInitialize"
+                  DowngradeErrorMessage="A newer version of Stop Watch is already installed."/>
+    <MediaTemplate EmbedCab="yes" CompressionLevel="high"/>
+    <Property Id="ARPPRODUCTICON" Value="StopWatchIcon"/>
+    <Property Id="ARPURLINFOABOUT" Value="https://github.com/Muhammad-Rajput-IT-Professional/Stopwatch"/>
+    <SetProperty Id="ARPINSTALLLOCATION" Value="[INSTALLFOLDER]" After="CostFinalize">1</SetProperty>
+    <Icon Id="StopWatchIcon" SourceFile="$(var.IconPath)"/>
+    <Binary Id="InstallerIcon" SourceFile="$(var.IconPath)"/>
+    <Directory Id="TARGETDIR" Name="SourceDir">
+      <Directory Id="LocalAppDataFolder">
+        <Directory Id="UserProgramsFolder" Name="Programs">
+          <Directory Id="INSTALLFOLDER" Name="Stop Watch">
+            <Component Id="Application" Guid="D823D2AA-7924-4F3D-853C-B625619E406F" Win64="yes">
+              <File Id="StopWatchExe" Name="Stop Watch.exe" Source="$(var.ExePath)"/>
+              <RegistryValue Root="HKCU" Key="Software\StopWatch\Installer" Name="InstallLocation"
+                             Type="string" Value="[INSTALLFOLDER]" KeyPath="yes"/>
+              <Shortcut Id="StartMenuShortcut" Directory="ApplicationProgramsFolder"
+                        Name="Stop Watch" Target="[#StopWatchExe]" WorkingDirectory="INSTALLFOLDER"
+                        Icon="StopWatchIcon" IconIndex="0" Advertise="no"/>
+              <RemoveFolder Id="RemoveInstallFolder" Directory="INSTALLFOLDER" On="uninstall"/>
+              <RemoveFolder Id="RemoveEmptyProgramsFolder" Directory="UserProgramsFolder" On="uninstall"/>
+              <RemoveFolder Id="RemoveStartMenuFolder" Directory="ApplicationProgramsFolder" On="uninstall"/>
+            </Component>
+          </Directory>
+        </Directory>
+      </Directory>
+      <Directory Id="ProgramMenuFolder">
+        <Directory Id="ApplicationProgramsFolder" Name="Stop Watch"/>
+      </Directory>
+    </Directory>
+    <Feature Id="MainFeature" Title="Stop Watch" Level="1" Absent="disallow">
+      <ComponentRef Id="Application"/>
+    </Feature>
+    <UI>
+      <TextStyle Id="StopWatchFont" FaceName="Segoe UI" Size="9"/>
+      <TextStyle Id="StopWatchHeading" FaceName="Segoe UI" Size="16" Bold="yes"/>
+      <Property Id="DefaultUIFont" Value="StopWatchFont"/>
+      <Dialog Id="StopWatchWelcome" Width="370" Height="220" Title="[ProductName] Setup" NoMinimize="yes">
+        <Control Id="Icon" Type="Icon" X="24" Y="18" Width="32" Height="32" Text="InstallerIcon" IconSize="32"/>
+        <Control Id="Heading" Type="Text" X="72" Y="24" Width="270" Height="30" Text="{\StopWatchHeading}Stop Watch"/>
+        <Control Id="Description" Type="Text" X="24" Y="70" Width="322" Height="50"
+                 Text="A lightweight native Rust app with multiple stopwatches, laps, and a floating timer."/>
+        <Control Id="Scope" Type="Text" X="24" Y="128" Width="322" Height="35"
+                 Text="Installs for your Windows account. Saved stopwatches are kept separately from the app."/>
+        <Control Id="Install" Type="PushButton" X="192" Y="180" Width="72" Height="22" Default="yes" Text="Install">
+          <Publish Event="EndDialog" Value="Return">1</Publish>
+        </Control>
+        <Control Id="Cancel" Type="PushButton" X="274" Y="180" Width="72" Height="22" Cancel="yes" Text="Cancel">
+          <Publish Event="EndDialog" Value="Exit">1</Publish>
+        </Control>
+      </Dialog>
+      <Dialog Id="StopWatchProgress" Width="370" Height="150" Title="[ProductName] Setup" Modeless="yes" NoMinimize="yes">
+        <Control Id="Heading" Type="Text" X="24" Y="24" Width="322" Height="30" TabSkip="no" Text="{\StopWatchHeading}Installing Stop Watch"/>
+        <Control Id="Progress" Type="ProgressBar" X="24" Y="82" Width="322" Height="16" ProgressBlocks="yes">
+          <Subscribe Event="SetProgress" Attribute="Progress"/>
+        </Control>
+      </Dialog>
+      <Dialog Id="StopWatchExit" Width="370" Height="180" Title="[ProductName] Setup" NoMinimize="yes">
+        <Control Id="Heading" Type="Text" X="24" Y="24" Width="322" Height="30" Text="{\StopWatchHeading}Setup complete"/>
+        <Control Id="Description" Type="Text" X="24" Y="70" Width="322" Height="30" Text="Setup completed successfully."/>
+        <Control Id="Finish" Type="PushButton" X="274" Y="132" Width="72" Height="22" Default="yes" Cancel="yes" Text="Finish">
+          <Publish Event="EndDialog" Value="Return">1</Publish>
+        </Control>
+      </Dialog>
+      <InstallUISequence>
+        <Show Dialog="StopWatchWelcome" Before="StopWatchProgress">NOT Installed</Show>
+        <Show Dialog="StopWatchProgress" Before="ExecuteAction">1</Show>
+        <Show Dialog="StopWatchExit" OnExit="success">1</Show>
+      </InstallUISequence>
+    </UI>
+    <UIRef Id="WixUI_Common"/>
+  </Product>
+</Wix>
