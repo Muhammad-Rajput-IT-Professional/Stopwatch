@@ -4,9 +4,9 @@ A Windows stopwatch desktop app written in Rust with native Win32 controls throu
 
 The app supports multiple stopwatches, laps, per-timer time adjustments, light/dark themes, a system tray menu, and a compact floating timer. Timing updates are scheduled only while a stopwatch is running.
 
-The interface uses rounded stopwatch cards, large timer digits, purple accents, and native owner-drawn buttons with vector icons. Click a stopwatch name or its circled plus button to expand renaming, time adjustments, and lap history. Tab, Shift+Tab, Space, and Enter work with the native controls.
+The interface uses rounded stopwatch cards, large timer digits, purple accents, and native owner-drawn buttons with vector icons. Click a stopwatch name or its circled plus button to expand renaming and time adjustments. **Show lap history** opens the optional lap list; **Hide lap history** collapses it without deleting laps. Tab, Shift+Tab, Space, and Enter work with the native controls.
 
-The arrow on each card toggles a borderless, topmost timer pill, initially aligned with the taskbar. Drag its time display or background to move it; its position is saved in your per-user settings. Its dropdown selects a stopwatch; the other buttons start/pause, reset, unfloat into the main window, and hide the pill. Closing the main window keeps the app in the notification area; use **File > Exit** or the tray menu to quit.
+The arrow on each card toggles a borderless, topmost timer pill, initially aligned with the taskbar. Drag its time display or background to move it; its position is saved in your per-user settings. Its dropdown selects a stopwatch; the other buttons start/pause, reset, unfloat into the main window, and hide the pill. Closing the main window keeps the app in the notification area; use the tray menu to quit. Opening Stop Watch again restores the existing instance.
 
 ## Build
 
@@ -19,8 +19,8 @@ rustup target add aarch64-pc-windows-msvc x86_64-pc-windows-msvc
 
 Run this from PowerShell on Windows ARM64 or x64. It initializes the appropriate Visual Studio environments, checks formatting, runs the unit tests and Clippy, builds both release executables, and creates:
 
-- `dist\StopWatch-0.1.0-arm64.msi`
-- `dist\StopWatch-0.1.0-x64.msi`
+- `dist\StopWatch-<version>-arm64.msi`
+- `dist\StopWatch-<version>-x64.msi`
 - `dist\SHA256SUMS.txt`
 
 Use `-Architecture arm64` or `-Architecture x64` to build just one installer. The script downloads official WiX 3.14.1 build tools into `.tools` and verifies the pinned archive's SHA-256. WiX is an installer build tool, not an application dependency.

@@ -6,11 +6,18 @@ mod paint;
 
 use model::{epoch_millis, format_duration, AppData, Stopwatch, Theme, APP_TITLE};
 use paint::{color, dot, icon, rounded, rounded_gradient, text, wide, DrawingRuntime, Resources};
-use std::{cell::RefCell, ffi::c_void, path::PathBuf};
+use std::{
+    cell::RefCell,
+    collections::hash_map::DefaultHasher,
+    ffi::c_void,
+    hash::{Hash, Hasher},
+    path::PathBuf,
+};
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::{Dwm::*, Gdi::*};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Threading::CreateMutexW;
 use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
 use windows::Win32::UI::Controls::*;
 use windows::Win32::UI::HiDpi::*;
@@ -23,6 +30,7 @@ const ROW_CLASS: PCWSTR = w!("StopwatchRustCards");
 const ROW_HOST: u16 = 180;
 const TRAY: u32 = WM_APP + 1;
 const RAISE_PILL: u32 = WM_APP + 2;
+const RESTORE_INSTANCE: u32 = WM_APP + 3;
 const ADD: u16 = 101;
 const NAME: u16 = 102;
 const THEME: u16 = 140;
@@ -53,15 +61,18 @@ struct Row {
 struct State {
     data: AppData,
     path: PathBuf,
+    instance_key: Vec<u16>,
     main: HWND,
     pill: HWND,
     rows: Vec<Row>,
     selected: Option<u64>,
     expanded: Option<u64>,
+    expanded_laps: Option<u64>,
     scroll: i32,
     max_scroll: i32,
     scrolling: bool,
     pill_dragging: bool,
+    keyboard_focus: bool,
     main_resources: Resources,
     pill_resources: Resources,
     tray: bool,
@@ -108,7 +119,7 @@ unsafe fn control(
         WINDOW_EX_STYLE(0),
         class,
         PCWSTR(label.as_ptr()),
-        WS_CHILD | WS_VISIBLE | WINDOW_STYLE(style),
+        WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS | WINDOW_STYLE(style),
         0,
         0,
         0,
@@ -182,17 +193,20 @@ unsafe extern "system" fn edit_proc(
     _: usize,
     _: usize,
 ) -> LRESULT {
+    let id = GetDlgCtrlID(hwnd);
+    let cue = if id == NAME as i32 {
+        "e.g., Performance Test 1, Dev Sprint, Cooking..."
+    } else if id >= ROW_BASE as i32 && (id - ROW_BASE as i32) % ROW_STRIDE as i32 == 14 {
+        "Minutes"
+    } else {
+        ""
+    };
     let result = DefSubclassProc(hwnd, msg, wp, lp);
-    if msg == WM_PAINT && GetWindowTextLengthW(hwnd) == 0 {
-        let id = GetDlgCtrlID(hwnd);
-        let cue = if id == NAME as i32 {
-            "e.g., Performance Test 1, Dev Sprint, Cooking..."
-        } else if id >= ROW_BASE as i32 && (id - ROW_BASE as i32) % ROW_STRIDE as i32 == 14 {
-            "Minutes"
-        } else {
-            ""
-        };
-        if !cue.is_empty() {
+    if !cue.is_empty() {
+        if msg == WM_PAINT
+            && GetWindowTextLengthW(hwnd) == 0
+            && windows::Win32::UI::Input::KeyboardAndMouse::GetFocus() != hwnd
+        {
             let dc = GetDC(hwnd);
             STATE.with(|s| {
                 let s = s.borrow();
@@ -209,6 +223,19 @@ unsafe extern "system" fn edit_proc(
                 );
             });
             ReleaseDC(hwnd, dc);
+        }
+        if matches!(
+            msg,
+            WM_SETFOCUS
+                | WM_KILLFOCUS
+                | WM_SETTEXT
+                | WM_CHAR
+                | WM_PASTE
+                | WM_CUT
+                | WM_CLEAR
+                | WM_UNDO
+        ) {
+            let _ = InvalidateRect(hwnd, None, true);
         }
     }
     if msg == WM_NCDESTROY {
@@ -296,46 +323,12 @@ unsafe fn create_main(hwnd: HWND) -> windows::core::Result<()> {
         "",
         WS_TABSTOP.0 | ES_AUTOHSCROLL as u32,
     )?;
-    let cue = wide("e.g., Performance Test 1, Dev Sprint, Cooking...");
-    SendMessageW(
-        edit,
-        EM_SETCUEBANNER,
-        WPARAM(1),
-        LPARAM(cue.as_ptr() as isize),
-    );
     SendMessageW(edit, EM_SETLIMITTEXT, WPARAM(160), LPARAM(0));
-    let menu = CreateMenu()?;
-    let file = CreatePopupMenu()?;
-    let view = CreatePopupMenu()?;
-    AppendMenuW(file, MF_STRING, OPEN as usize, w!("Open Stop Watch"))?;
-    AppendMenuW(file, MF_STRING, EXIT as usize, w!("Exit"))?;
-    AppendMenuW(view, MF_STRING, THEME as usize, w!("Light / dark theme"))?;
-    AppendMenuW(view, MF_STRING, FLOAT as usize, w!("Floating timer"))?;
-    AppendMenuW(menu, MF_POPUP, file.0 as usize, w!("File"))?;
-    AppendMenuW(menu, MF_POPUP, view.0 as usize, w!("View"))?;
-    for (menu, position, data) in [
-        (menu, 0, 701),
-        (menu, 1, 702),
-        (file, 0, OPEN as usize),
-        (file, 1, EXIT as usize),
-        (view, 0, THEME as usize),
-        (view, 1, FLOAT as usize),
-    ] {
-        let item = MENUITEMINFOW {
-            cbSize: std::mem::size_of::<MENUITEMINFOW>() as u32,
-            fMask: MIIM_FTYPE | MIIM_DATA,
-            fType: MFT_OWNERDRAW,
-            dwItemData: data,
-            ..Default::default()
-        };
-        SetMenuItemInfoW(menu, position, true, &item)?;
-    }
-    SetMenu(hwnd, menu)?;
     let host = CreateWindowExW(
         WS_EX_CONTROLPARENT,
         ROW_CLASS,
         w!("Stopwatches"),
-        WS_CHILD | WS_VISIBLE | WS_CLIPCHILDREN,
+        WS_CHILD | WS_VISIBLE | WS_CLIPCHILDREN | WS_CLIPSIBLINGS,
         0,
         0,
         0,
@@ -396,7 +389,7 @@ unsafe fn rebuild_rows() -> windows::core::Result<()> {
         )?);
         for (offset, label) in [
             (2, "Show floating timer"),
-            (3, "Adjust time / lap history"),
+            (3, "Show stopwatch details"),
             (4, "Start stopwatch"),
             (5, "Record lap"),
             (6, "Reset stopwatch"),
@@ -428,13 +421,6 @@ unsafe fn rebuild_rows() -> windows::core::Result<()> {
             "",
             WS_TABSTOP.0 | ES_AUTOHSCROLL as u32,
         )?);
-        let cue = wide("Minutes");
-        SendMessageW(
-            controls[14],
-            EM_SETCUEBANNER,
-            WPARAM(1),
-            LPARAM(cue.as_ptr() as isize),
-        );
         for (offset, label) in [(15, "Add minutes"), (16, "Subtract"), (17, "Clear laps")] {
             controls.push(button(host, base + offset, label)?);
         }
@@ -445,6 +431,7 @@ unsafe fn rebuild_rows() -> windows::core::Result<()> {
             "",
             WS_TABSTOP.0 | WS_VSCROLL.0 | LBS_NOINTEGRALHEIGHT as u32 | LBS_NOTIFY as u32,
         )?);
+        controls.push(button(host, base + 19, "Show lap history")?);
         rows.push(Row {
             id: timer.id,
             controls,
@@ -466,21 +453,23 @@ unsafe fn layout(hwnd: HWND) {
         (
             s.rows.clone(),
             s.expanded,
+            s.expanded_laps,
             s.scroll,
             rect.right * 96 / dpi,
             rect.bottom * 96 / dpi,
             dpi,
         )
     });
-    let (rows, expanded, scroll, width, height, dpi) = snapshot;
+    let (rows, expanded, expanded_laps, scroll, width, height, dpi) = snapshot;
     let pos = |control: HWND, x: i32, y: i32, w: i32, h: i32| {
-        let _ = MoveWindow(
+        let _ = SetWindowPos(
             control,
+            HWND::default(),
             x * dpi / 96,
             y * dpi / 96,
             w * dpi / 96,
             h * dpi / 96,
-            true,
+            SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOCOPYBITS | SWP_NOREDRAW,
         );
     };
     for (id, x, w) in [
@@ -492,7 +481,7 @@ unsafe fn layout(hwnd: HWND) {
     ] {
         pos(child(hwnd, id), x, 48, w, 36);
     }
-    pos(child(hwnd, NAME), 60, 188, width - 324, 34);
+    pos(child(hwnd, NAME), 60, 196, width - 324, 22);
     pos(child(hwnd, NEW_LABEL), 58, 160, 300, 22);
     pos(child(hwnd, ADD), width - 236, 176, 196, 48);
     pos(child(hwnd, ROW_HOST), 0, 288, width, (height - 288).max(0));
@@ -501,17 +490,15 @@ unsafe fn layout(hwnd: HWND) {
     for row in &rows {
         let c = &row.controls;
         let details = expanded == Some(row.id);
-        let row_height = if details { 356 } else { 80 };
+        let laps = details && expanded_laps == Some(row.id);
+        let row_height = row_height(details, laps);
         let visible = y + row_height > 0 && y < height;
         for (i, control) in c.iter().enumerate() {
-            let _ = ShowWindow(
-                *control,
-                if visible && (i < 8 || details) {
-                    SW_SHOW
-                } else {
-                    SW_HIDE
-                },
-            );
+            let should_show = visible && (i < 8 || (details && (i != 17 && i != 18 || laps)));
+            let shown = GetWindowLongW(*control, GWL_STYLE) as u32 & WS_VISIBLE.0 != 0;
+            if should_show != shown {
+                let _ = ShowWindow(*control, if should_show { SW_SHOW } else { SW_HIDE });
+            }
         }
         pos(c[0], 76, y + 12, (width - 696).max(160), 54);
         pos(c[1], width - 580, y + 14, 242, 50);
@@ -526,16 +513,19 @@ unsafe fn layout(hwnd: HWND) {
             pos(c[i], x, y + 18, 42, 42);
         }
         if details {
-            pos(c[8], 60, y + 100, 260, 30);
+            pos(c[8], 60, y + 105, 260, 20);
             pos(c[9], 332, y + 96, 90, 38);
             for (i, x) in [(10, 450), (11, 544), (12, 638), (13, 732)] {
                 pos(c[i], x, y + 96, 86, 38);
             }
-            pos(c[14], 60, y + 150, 120, 30);
+            pos(c[14], 60, y + 155, 120, 20);
             pos(c[15], 192, y + 146, 120, 38);
             pos(c[16], 324, y + 146, 100, 38);
-            pos(c[17], width - 156, y + 146, 120, 38);
-            pos(c[18], 60, y + 216, width - 120, 122);
+            pos(c[19], width - 200, y + 96, 164, 38);
+            if laps {
+                pos(c[17], width - 156, y + 146, 120, 38);
+                pos(c[18], 60, y + 216, width - 120, 122);
+            }
         }
         y += row_height + 18;
     }
@@ -551,28 +541,31 @@ unsafe fn layout(hwnd: HWND) {
         let s = s.as_ref().unwrap();
         (s.main_resources.normal, s.main_resources.small)
     });
-    SendMessageW(
-        child(hwnd, NAME),
-        WM_SETFONT,
-        WPARAM(fonts.0 .0 as usize),
-        LPARAM(1),
-    );
+    let set_font = |control: HWND, font: HFONT| {
+        if SendMessageW(control, WM_GETFONT, WPARAM(0), LPARAM(0)).0 != font.0 as isize {
+            SendMessageW(control, WM_SETFONT, WPARAM(font.0 as usize), LPARAM(0));
+        }
+    };
+    set_font(child(hwnd, NAME), fonts.0);
     for row in rows {
         for i in [8, 14, 18] {
-            SendMessageW(
-                row.controls[i],
-                WM_SETFONT,
-                WPARAM(fonts.1 .0 as usize),
-                LPARAM(1),
-            );
+            set_font(row.controls[i], fonts.1);
         }
     }
-    let _ = InvalidateRect(hwnd, None, false);
-    let _ = InvalidateRect(child(hwnd, ROW_HOST), None, false);
+    redraw_layout(hwnd);
+}
+
+unsafe fn redraw_layout(hwnd: HWND) {
+    let _ = RedrawWindow(
+        hwnd,
+        None,
+        HRGN::default(),
+        RDW_INVALIDATE | RDW_ALLCHILDREN,
+    );
 }
 
 fn refresh(details: bool) {
-    let (main, pill, rows, timers, selected, expanded) = STATE.with(|s| {
+    let (main, pill, rows, timers, selected, expanded, expanded_laps) = STATE.with(|s| {
         let s = s.borrow();
         let s = s.as_ref().unwrap();
         (
@@ -600,6 +593,7 @@ fn refresh(details: bool) {
                 .collect::<Vec<_>>(),
             s.selected,
             s.expanded,
+            s.expanded_laps,
         )
     });
     let now = epoch_millis();
@@ -623,6 +617,14 @@ fn refresh(details: bool) {
                     },
                 );
                 set_text(
+                    row.controls[3],
+                    if expanded == Some(timer.id) {
+                        "Hide stopwatch details"
+                    } else {
+                        "Show stopwatch details"
+                    },
+                );
+                set_text(
                     row.controls[4],
                     if timer.is_running() {
                         "Pause stopwatch"
@@ -631,6 +633,18 @@ fn refresh(details: bool) {
                     },
                 );
                 if expanded == Some(timer.id) {
+                    set_text(
+                        row.controls[19],
+                        &format!(
+                            "{} lap history ({})",
+                            if expanded_laps == Some(timer.id) {
+                                "Hide"
+                            } else {
+                                "Show"
+                            },
+                            timer.laps.len()
+                        ),
+                    );
                     let list = row.controls[18];
                     SendMessageW(list, LB_RESETCONTENT, WPARAM(0), LPARAM(0));
                     for lap in timer.laps.iter().rev() {
@@ -695,15 +709,13 @@ fn compact_duration(ms: u64) -> String {
     }
 }
 
-fn menu_label(id: usize) -> &'static str {
-    match id {
-        701 => "File",
-        702 => "View",
-        301 => "Open Stop Watch",
-        304 => "Exit",
-        140 => "Light / dark theme",
-        141 => "Floating timer",
-        _ => "",
+fn row_height(details: bool, laps: bool) -> i32 {
+    if !details {
+        80
+    } else if laps {
+        356
+    } else {
+        202
     }
 }
 
@@ -770,11 +782,9 @@ unsafe fn paint_main(hwnd: HWND, dc: HDC, cards: bool) {
         let saved = SaveDC(dc);
         IntersectClipRect(dc, 0, 0, client.right, client.bottom);
         for timer in &s.data.stopwatches {
-            let height = if s.expanded == Some(timer.id) {
-                356
-            } else {
-                80
-            };
+            let details = s.expanded == Some(timer.id);
+            let laps = details && s.expanded_laps == Some(timer.id);
+            let height = row_height(details, laps);
             if y + height > 0 && y < client.bottom * 96 / r.dpi {
                 rounded(
                     dc,
@@ -807,14 +817,16 @@ unsafe fn paint_main(hwnd: HWND, dc: HDC, cards: bool) {
                         p.background,
                         p.border,
                     );
-                    text(
-                        dc,
-                        r.small,
-                        p.muted,
-                        r.rect(60, y + 184, 400, 24),
-                        "LAP HISTORY   /   SPLIT   /   TOTAL",
-                        DT_LEFT,
-                    );
+                    if laps {
+                        text(
+                            dc,
+                            r.small,
+                            p.muted,
+                            r.rect(60, y + 184, 400, 24),
+                            "LAP HISTORY   /   SPLIT   /   TOTAL",
+                            DT_LEFT,
+                        );
+                    }
                 }
             }
             y += height + 18;
@@ -856,28 +868,6 @@ unsafe fn draw_item(item: &DRAWITEMSTRUCT, pill: bool) {
         };
         let p = r.palette;
         let dark = s.data.theme == Theme::Dark;
-        if item.CtlType == ODT_MENU {
-            FillRect(
-                item.hDC,
-                &item.rcItem,
-                if item.itemState.0 & ODS_SELECTED.0 != 0 {
-                    r.card
-                } else {
-                    r.background
-                },
-            );
-            let mut rect = item.rcItem;
-            rect.left += r.px(8);
-            text(
-                item.hDC,
-                r.small,
-                p.text,
-                rect,
-                menu_label(item.itemData),
-                DT_LEFT,
-            );
-            return;
-        }
         let id = item.CtlID as u16;
         let label = get_text(item.hwndItem);
         let mut rect = item.rcItem;
@@ -1034,52 +1024,12 @@ unsafe fn draw_item(item: &DRAWITEMSTRUCT, pill: bool) {
                 icon(dc, rect, ink, kind, row && (offset == 2 || offset == 3));
             }
         }
-        if item.itemState.0 & ODS_FOCUS.0 != 0 {
+        if item.itemState.0 & ODS_FOCUS.0 != 0 && (!(row && offset == 0) || s.keyboard_focus) {
             rect.left += 3;
             rect.top += 3;
             rect.right -= 3;
             rect.bottom -= 3;
             let _ = DrawFocusRect(dc, &rect);
-        }
-    });
-}
-
-unsafe fn paint_menu(hwnd: HWND, dc: HDC) {
-    let mut bar = MENUBARINFO {
-        cbSize: std::mem::size_of::<MENUBARINFO>() as u32,
-        ..Default::default()
-    };
-    if GetMenuBarInfo(hwnd, OBJID_MENU, 0, &mut bar).is_err() {
-        return;
-    }
-    let mut window = RECT::default();
-    let _ = GetWindowRect(hwnd, &mut window);
-    let mut rect = bar.rcBar;
-    rect.left -= window.left;
-    rect.right -= window.left;
-    rect.top -= window.top;
-    rect.bottom -= window.top;
-    STATE.with(|s| {
-        let s = s.borrow();
-        let r = &s.as_ref().unwrap().main_resources;
-        FillRect(dc, &rect, r.background);
-        for i in 0..2 {
-            let mut item = RECT::default();
-            if GetMenuItemRect(hwnd, GetMenu(hwnd), i, &mut item).is_ok() {
-                item.left -= window.left;
-                item.right -= window.left;
-                item.top -= window.top;
-                item.bottom -= window.top;
-                item.left += r.px(8);
-                text(
-                    dc,
-                    r.small,
-                    r.palette.text,
-                    item,
-                    menu_label(701 + i as usize),
-                    DT_LEFT,
-                );
-            }
         }
     });
 }
@@ -1106,16 +1056,6 @@ unsafe fn theme() {
         s.pill_resources = pill_resources;
     });
     appearance(main, dark);
-    let background = STATE.with(|s| s.borrow().as_ref().unwrap().main_resources.background);
-    let menu = GetMenu(main);
-    let info = MENUINFO {
-        cbSize: std::mem::size_of::<MENUINFO>() as u32,
-        fMask: MIM_BACKGROUND | MIM_APPLYTOSUBMENUS,
-        hbrBack: background,
-        ..Default::default()
-    };
-    let _ = SetMenuInfo(menu, &info);
-    let _ = DrawMenuBar(main);
     layout(main);
     if !pill.0.is_null() {
         appearance(pill, dark);
@@ -1234,6 +1174,7 @@ unsafe fn command(id: u16) {
                 s.data.stopwatches.clear();
                 s.selected = None;
                 s.expanded = None;
+                s.expanded_laps = None;
                 rebuild = true;
             }
             PLAY | RESET => {
@@ -1262,6 +1203,7 @@ unsafe fn command(id: u16) {
                             } else {
                                 Some(t.id)
                             };
+                            s.expanded_laps = None;
                         }
                         2 => {
                             show_pill = true;
@@ -1270,6 +1212,10 @@ unsafe fn command(id: u16) {
                         5 => t.record_lap(now),
                         6 => t.reset(),
                         7 => {
+                            if s.expanded == Some(t.id) {
+                                s.expanded = None;
+                                s.expanded_laps = None;
+                            }
                             s.data.stopwatches.remove(index);
                             s.selected = s.data.stopwatches.first().map(|t| t.id);
                             rebuild = true;
@@ -1299,6 +1245,13 @@ unsafe fn command(id: u16) {
                             }
                         }
                         17 => t.laps.clear(),
+                        19 => {
+                            s.expanded_laps = if s.expanded_laps == Some(t.id) {
+                                None
+                            } else {
+                                Some(t.id)
+                            };
+                        }
                         _ => return,
                     }
                 }
@@ -1433,15 +1386,17 @@ unsafe fn layout_pill(hwnd: HWND) {
         (EXPAND, 220, 26),
         (CLOSE, 250, 24),
     ] {
-        let _ = MoveWindow(
+        let _ = SetWindowPos(
             child(hwnd, id),
+            HWND::default(),
             x * dpi / 96,
             5 * dpi / 96,
             w * dpi / 96,
             26 * dpi / 96,
-            true,
+            SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOCOPYBITS | SWP_NOREDRAW,
         );
     }
+    redraw_layout(hwnd);
 }
 
 struct PillObstacles {
@@ -1842,6 +1797,10 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
             raise_visible_pill();
             LRESULT(0)
         }
+        RESTORE_INSTANCE if !pill => {
+            command(OPEN);
+            LRESULT(0)
+        }
         WM_ACTIVATE if !pill => {
             let result = DefWindowProcW(hwnd, msg, wp, lp);
             if wp.0 & 0xffff != WA_INACTIVE as usize {
@@ -1849,31 +1808,9 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
             }
             result
         }
-        WM_NCPAINT | WM_NCACTIVATE if !pill => {
-            let result = DefWindowProcW(hwnd, msg, wp, lp);
-            let dc = GetWindowDC(hwnd);
-            paint_menu(hwnd, dc);
-            ReleaseDC(hwnd, dc);
-            result
-        }
-        WM_PRINT if !pill => {
-            let result = DefWindowProcW(hwnd, msg, wp, lp);
-            paint_menu(hwnd, HDC(wp.0 as *mut c_void));
-            result
-        }
         WM_DRAWITEM => {
             draw_item(&*(lp.0 as *const DRAWITEMSTRUCT), pill);
             LRESULT(1)
-        }
-        WM_MEASUREITEM => {
-            let item = &mut *(lp.0 as *mut MEASUREITEMSTRUCT);
-            if item.CtlType == ODT_MENU {
-                let dpi = GetDpiForWindow(hwnd).max(96);
-                item.itemWidth = if item.itemData >= 700 { 40 } else { 200 } * dpi / 96;
-                item.itemHeight = 24 * dpi / 96;
-                return LRESULT(1);
-            }
-            DefWindowProcW(hwnd, msg, wp, lp)
         }
         WM_NOTIFY => {
             let header = &*(lp.0 as *const NMHDR);
@@ -1938,6 +1875,12 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
             LRESULT(0)
         }
         WM_SIZE => {
+            if wp.0 == SIZE_MINIMIZED as usize {
+                if !pill {
+                    refresh(false);
+                }
+                return LRESULT(0);
+            }
             if !pill {
                 layout(hwnd);
                 refresh(false);
@@ -2077,6 +2020,10 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
             } else {
                 let _ = tray_icon(hwnd, false);
                 let _ = KillTimer(hwnd, 1);
+                STATE.with(|s| {
+                    let s = s.borrow();
+                    let _ = RemovePropW(hwnd, PCWSTR(s.as_ref().unwrap().instance_key.as_ptr()));
+                });
                 let icon = STATE.with(|s| s.borrow().as_ref().unwrap().icon);
                 let _ = DestroyIcon(icon);
                 PostQuitMessage(0);
@@ -2095,9 +2042,72 @@ impl GetClassInfoAtom {
     }
 }
 
+struct InstanceGuard(HANDLE);
+
+impl Drop for InstanceGuard {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = CloseHandle(self.0);
+        }
+    }
+}
+
+struct InstanceSearch<'a> {
+    key: &'a [u16],
+    hwnd: HWND,
+}
+
+unsafe extern "system" fn find_instance(hwnd: HWND, lp: LPARAM) -> BOOL {
+    let search = &mut *(lp.0 as *mut InstanceSearch<'_>);
+    if !GetPropW(hwnd, PCWSTR(search.key.as_ptr())).0.is_null() {
+        search.hwnd = hwnd;
+        return false.into();
+    }
+    true.into()
+}
+
+unsafe fn restore_instance(key: &[u16]) -> bool {
+    for _ in 0..100 {
+        let mut search = InstanceSearch {
+            key,
+            hwnd: HWND::default(),
+        };
+        let _ = EnumWindows(
+            Some(find_instance),
+            LPARAM((&mut search as *mut InstanceSearch<'_>) as isize),
+        );
+        if !search.hwnd.0.is_null() {
+            let mut process = 0;
+            GetWindowThreadProcessId(search.hwnd, Some(&mut process));
+            let _ = AllowSetForegroundWindow(process);
+            return PostMessageW(search.hwnd, RESTORE_INSTANCE, WPARAM(0), LPARAM(0)).is_ok();
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    false
+}
+
 fn run() -> Result<(), String> {
     let dir = PathBuf::from(std::env::var_os("APPDATA").ok_or("APPDATA is unavailable")?)
         .join("StopwatchRust");
+    let mut hasher = DefaultHasher::new();
+    dir.to_string_lossy().to_lowercase().hash(&mut hasher);
+    let instance_name = format!("StopwatchRust-{:016x}", hasher.finish());
+    let instance_key = wide(&instance_name);
+    let mutex_name = wide(&format!("Local\\{instance_name}"));
+    let _instance = unsafe {
+        let handle =
+            CreateMutexW(None, false, PCWSTR(mutex_name.as_ptr())).map_err(|e| e.to_string())?;
+        let exists = GetLastError() == ERROR_ALREADY_EXISTS;
+        let guard = InstanceGuard(handle);
+        if exists {
+            if restore_instance(&instance_key) {
+                return Ok(());
+            }
+            return Err("Stop Watch is already running but could not be opened.".into());
+        }
+        guard
+    };
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let path = dir.join("settings.json");
     let mut data = if path.exists() {
@@ -2123,15 +2133,18 @@ fn run() -> Result<(), String> {
             *s.borrow_mut() = Some(State {
                 data,
                 path,
+                instance_key,
                 main: HWND::default(),
                 pill: HWND::default(),
                 rows: Vec::new(),
                 selected,
                 expanded: None,
+                expanded_laps: None,
                 scroll: 0,
                 max_scroll: 0,
                 scrolling: false,
                 pill_dragging: false,
+                keyboard_focus: false,
                 main_resources: Resources::new(96, dark),
                 pill_resources: Resources::new(96, dark),
                 tray: false,
@@ -2144,6 +2157,7 @@ fn run() -> Result<(), String> {
         }
         for name in [MAIN_CLASS, PILL_CLASS, ROW_CLASS] {
             let class = WNDCLASSW {
+                style: CS_HREDRAW | CS_VREDRAW,
                 lpfnWndProc: if name == ROW_CLASS {
                     Some(rows_proc)
                 } else {
@@ -2179,6 +2193,16 @@ fn run() -> Result<(), String> {
             None,
         )
         .map_err(|e| e.to_string())?;
+        STATE
+            .with(|s| {
+                let s = s.borrow();
+                SetPropW(
+                    hwnd,
+                    PCWSTR(s.as_ref().unwrap().instance_key.as_ptr()),
+                    HANDLE(std::ptr::dangling_mut::<c_void>()),
+                )
+            })
+            .map_err(|e| e.to_string())?;
         let _stacking_hooks = StackingHooks::install()?;
         let _ = ShowWindow(hwnd, SW_SHOW);
         refresh(true);
@@ -2198,6 +2222,26 @@ fn run() -> Result<(), String> {
                 } else {
                     hwnd
                 };
+            let keyboard = match msg.message {
+                WM_KEYDOWN | WM_SYSKEYDOWN => Some(true),
+                WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN => Some(false),
+                _ => None,
+            };
+            if let Some(keyboard) = keyboard {
+                let changed = STATE.with(|s| {
+                    let mut s = s.borrow_mut();
+                    let s = s.as_mut().unwrap();
+                    let changed = s.keyboard_focus != keyboard;
+                    s.keyboard_focus = keyboard;
+                    changed
+                });
+                if changed {
+                    let focus = windows::Win32::UI::Input::KeyboardAndMouse::GetFocus();
+                    if !focus.0.is_null() {
+                        let _ = InvalidateRect(focus, None, false);
+                    }
+                }
+            }
             if msg.message == WM_KEYDOWN && msg.wParam.0 == 13 {
                 let id = GetDlgCtrlID(msg.hwnd) as u16;
                 if id == NAME {
@@ -2244,6 +2288,66 @@ mod tests {
     fn pill_time_preserves_hours_only_when_needed() {
         assert_eq!(compact_duration(2_742_250), "45:42.25");
         assert_eq!(compact_duration(3_600_000), "01:00:00.00");
+    }
+
+    #[test]
+    fn layout_redraw_invalidates_nested_controls() {
+        unsafe {
+            let instance = GetModuleHandleW(None).unwrap();
+            let parent = CreateWindowExW(
+                WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+                w!("STATIC"),
+                w!(""),
+                WS_POPUP | WS_VISIBLE | WS_CLIPCHILDREN,
+                -32000,
+                -32000,
+                300,
+                200,
+                HWND::default(),
+                HMENU::default(),
+                instance,
+                None,
+            )
+            .unwrap();
+            let child = CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                w!("STATIC"),
+                w!(""),
+                WS_CHILD | WS_VISIBLE | WS_CLIPCHILDREN,
+                0,
+                0,
+                200,
+                100,
+                parent,
+                HMENU::default(),
+                instance,
+                None,
+            )
+            .unwrap();
+            let button = CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                w!("BUTTON"),
+                w!("test"),
+                WS_CHILD | WS_VISIBLE,
+                0,
+                0,
+                80,
+                30,
+                child,
+                HMENU::default(),
+                instance,
+                None,
+            )
+            .unwrap();
+            for window in [parent, child, button] {
+                let _ = ValidateRect(window, None);
+            }
+            redraw_layout(parent);
+            let invalidated =
+                [parent, child, button].map(|window| GetUpdateRect(window, None, false).as_bool());
+            let _ = DestroyWindow(parent);
+            assert_eq!(invalidated, [true; 3]);
+        }
     }
 
     #[test]
